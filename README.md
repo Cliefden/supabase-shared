@@ -28,6 +28,7 @@ the edge runtime, and tested) and Celiador's APNs sender. See
 | `src/appstore/` | `createAppStoreVerifier({bundleIds, appAppleId?, allowSandbox?})` → `verifyTransaction`, `verifyNotification`, `verifyRenewalInfo`; `statusFromTransaction`; `verifyAppleJWS`, `AppleJWSError`, `verificationReason`; vendored Apple roots |
 | `src/account.ts` | `purgeUserStorage(service, bucket, userId)`, `listAllPaths`, `deleteAuthUser(service, userId)` (404 = success), `deleteAccount({req, buckets, beforeDelete?})` |
 | `src/stripe.ts` | canonical `mapStripeStatus`, `isEntitled`, `subscriptionPeriodEnd`, `resolveUserId`, `verifyWebhook`, `eventModeMatches`/`isLiveKey`, `deleteStripeCustomer`. The Stripe SDK is passed in. |
+| `src/googleplay.ts` | `createPlayClient({packageName, serviceAccount})` → `getSubscription`, `acknowledge`, `cancel`; `statusFromPlaySubscription`, `needsAcknowledgement`, `willCharge`, `isPurchaseToken`, `PlayApiError`; for notifications `isGooglePush`, `parsePlayNotification` |
 | `src/anthropic.ts` | `anthropicConfig()` (env), `parseAllowedModels`, `pickModel`, `cachedSystem`, `postMessages(body, {retries: 3})`, `upstreamError`, `anthropicHttpError`, `responseText` |
 | `src/ratelimit.ts` | `rateLimiter({perMinute})` (in-memory sliding window), the `DailyCap` interface, `enforceDailyCap(cap, userId)` |
 | `src/apns.ts` | `sendAlert`, `sendLiveActivity` (env-configured), `createApnsClient(cfg)`, `isDeadToken`, `isValidDeviceToken`, `hostFor` |
