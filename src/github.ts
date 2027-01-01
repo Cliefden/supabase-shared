@@ -7,12 +7,15 @@
 // can at most file labelled issues in that app's own repo, rate limited.
 //
 // Env:
-//   ISSUE_APPS                   JSON: { "<appKey>": { "repo": "Cliefden/Otta",
+//   ISSUE_APPS                   JSON: { "<appKey>": { "repo": "Crawik/Otta",
 //                                "bundleIds": ["com.crawik.otta"], "labels": ["from-app"] } }
 //   GITHUB_TOKEN                 a fine-grained PAT with Issues: read/write on those repos — OR —
-//   GITHUB_APP_ID + GITHUB_APP_PRIVATE_KEY + GITHUB_APP_INSTALLATION_ID
-//                                a GitHub App installed on the org (preferred: not tied to a
-//                                person, tokens rotate). The key may be PKCS#1 ("BEGIN RSA
+//   GITHUB_APP_ID + GITHUB_APP_PRIVATE_KEY [+ GITHUB_APP_INSTALLATION_ID]
+//                                a GitHub App (preferred: not tied to a person, tokens rotate).
+//                                The installation is looked up per repo owner, so repos may
+//                                live in several accounts/orgs as long as the App is installed
+//                                on each; GITHUB_APP_INSTALLATION_ID is optional (used only for
+//                                calls that name no repo). The key may be PKCS#1 ("BEGIN RSA
 //                                PRIVATE KEY", as GitHub downloads it) or PKCS#8.
 //   GITHUB_API_URL               default https://api.github.com
 //   ISSUE_ATTACHMENTS_BUCKET     optional storage bucket for screenshots (signed URLs, 1 year)
@@ -336,8 +339,8 @@ export function issueLabels(app: IssueAppConfig, report: IssueReport): string[] 
 // ---------------------------------------------------------------- GitHub auth
 
 export interface GitHubAuth {
-  /** A token valid for the next request. */
-  token(): Promise<string>;
+  /** A token valid for the next request; `repo` (`owner/name`) picks the App installation that covers it. */
+  token(repo?: string): Promise<string>;
 }
 
 export function staticToken(token: string): GitHubAuth {
@@ -348,7 +351,8 @@ export interface GitHubAppAuthOptions {
   appId: string;
   /** PEM: PKCS#1 ("BEGIN RSA PRIVATE KEY") or PKCS#8 ("BEGIN PRIVATE KEY"); `\n` escapes OK. */
   privateKey: string;
-  installationId: string;
+  /** Used when `token()` names no repo. With a repo, the installation is looked up for its owner. */
+  installationId?: string;
   apiUrl?: string;
   fetch?: typeof fetch;
   now?: () => number;
@@ -401,14 +405,21 @@ const APP_JWT_TTL_SEC = 9 * 60;
 /** Refresh installation tokens this long before `expires_at`. */
 const TOKEN_REFRESH_MARGIN_MS = 5 * 60 * 1000;
 
-/** GitHub App auth: RS256 app JWT → installation access token, cached until shortly before expiry. */
+/**
+ * GitHub App auth: RS256 app JWT → installation access token, cached per installation until
+ * shortly before expiry. `token(repo)` finds the installation for the repo's owner
+ * (GET /repos/{owner}/{repo}/installation, cached per owner), so one App can serve repos in
+ * several accounts/orgs.
+ */
 export function githubAppAuth(opts: GitHubAppAuthOptions): GitHubAuth {
   const now = opts.now ?? Date.now;
   const doFetch = opts.fetch ?? fetch;
   const api = (opts.apiUrl ?? GITHUB_API).replace(/\/$/, "");
   let keyPromise: Promise<CryptoKey> | null = null;
-  let cached: { token: string; expiresAt: number } | null = null;
-  let inFlight: Promise<string> | null = null;
+  const cached = new Map<string, { token: string; expiresAt: number }>();
+  const inFlight = new Map<string, Promise<string>>();
+  /** owner (lowercased) → installation id. Failures are not cached, so installing the App later just works. */
+  const installations = new Map<string, Promise<string>>();
 
   function signingKey(): Promise<CryptoKey> {
     if (!keyPromise) {
@@ -436,30 +447,67 @@ export function githubAppAuth(opts: GitHubAppAuthOptions): GitHubAuth {
     return `${unsigned}.${b64url(new Uint8Array(sig))}`;
   }
 
-  async function mint(): Promise<string> {
-    const res = await doFetch(`${api}/app/installations/${opts.installationId}/access_tokens`, {
-      method: "POST",
-      headers: { ...GITHUB_HEADERS, Authorization: `Bearer ${await appJwt()}` },
-      signal: AbortSignal.timeout(10_000),
-    });
+  async function appCall(path: string, method: string, what: string): Promise<Record<string, unknown>> {
+    let res: Response;
+    try {
+      res = await doFetch(`${api}${path}`, {
+        method,
+        headers: { ...GITHUB_HEADERS, Authorization: `Bearer ${await appJwt()}` },
+        signal: AbortSignal.timeout(10_000),
+      });
+    } catch (err) {
+      throw new GitHubError(0, `${what}: ${String(err)}`);
+    }
     const text = await res.text().catch(() => "");
-    if (!res.ok) throw new GitHubError(res.status, `installation token: ${text.slice(0, 300)}`);
-    const data = JSON.parse(text) as { token?: string; expires_at?: string };
-    if (!data.token) throw new GitHubError(res.status, "installation token: no token in response");
+    if (!res.ok) throw new GitHubError(res.status, `${what}: ${text.slice(0, 300)}`);
+    try {
+      return JSON.parse(text);
+    } catch {
+      throw new GitHubError(res.status, `${what}: unparseable response`);
+    }
+  }
+
+  function installationFor(repo: string): Promise<string> {
+    const owner = repo.split("/")[0].toLowerCase();
+    let p = installations.get(owner);
+    if (!p) {
+      p = appCall(`/repos/${repo}/installation`, "GET", `installation for ${repo}`).then((data) => {
+        if (typeof data.id !== "number" && typeof data.id !== "string") {
+          throw new GitHubError(200, `installation for ${repo}: no id in response`);
+        }
+        return String(data.id);
+      });
+      p.catch(() => {
+        if (installations.get(owner) === p) installations.delete(owner);
+      });
+      installations.set(owner, p);
+    }
+    return p;
+  }
+
+  async function mint(installationId: string): Promise<string> {
+    const data = await appCall(`/app/installations/${installationId}/access_tokens`, "POST", "installation token") as {
+      token?: string;
+      expires_at?: string;
+    };
+    if (!data.token) throw new GitHubError(201, "installation token: no token in response");
     const expiresAt = data.expires_at ? Date.parse(data.expires_at) : now() + 55 * 60 * 1000;
-    cached = { token: data.token, expiresAt };
+    cached.set(installationId, { token: data.token, expiresAt });
     return data.token;
   }
 
   return {
-    async token() {
-      if (cached && cached.expiresAt - now() > TOKEN_REFRESH_MARGIN_MS) return cached.token;
-      if (!inFlight) {
-        inFlight = mint().finally(() => {
-          inFlight = null;
-        });
+    async token(repo?: string) {
+      const installationId = repo ? await installationFor(repo) : opts.installationId;
+      if (!installationId) throw new GitHubError(500, "GitHub App: no repo given and no installation id configured");
+      const hit = cached.get(installationId);
+      if (hit && hit.expiresAt - now() > TOKEN_REFRESH_MARGIN_MS) return hit.token;
+      let p = inFlight.get(installationId);
+      if (!p) {
+        p = mint(installationId).finally(() => inFlight.delete(installationId));
+        inFlight.set(installationId, p);
       }
-      return await inFlight;
+      return await p;
     },
   };
 }
@@ -470,11 +518,11 @@ export function githubAuthFromEnv(): GitHubAuth | null {
   const appId = env("GITHUB_APP_ID");
   const key = env("GITHUB_APP_PRIVATE_KEY");
   const installation = env("GITHUB_APP_INSTALLATION_ID");
-  if (appId && key && installation) {
+  if (appId && key) {
     return githubAppAuth({
       appId,
       privateKey: key,
-      installationId: installation,
+      installationId: installation || undefined,
       apiUrl: env("GITHUB_API_URL") || undefined,
     });
   }
@@ -513,7 +561,7 @@ export interface CreatedIssue {
 /** POST /repos/{repo}/issues. Throws GitHubError on a non-2xx or a connection failure (status 0). */
 export async function createIssue(input: CreateIssueInput, opts: CreateIssueOptions): Promise<CreatedIssue> {
   const api = (opts.apiUrl ?? GITHUB_API).replace(/\/$/, "");
-  const token = await opts.auth.token();
+  const token = await opts.auth.token(input.repo);
   const payload: Record<string, unknown> = { title: input.title, body: input.body };
   if (input.labels?.length) payload.labels = input.labels;
   if (input.assignees?.length) payload.assignees = input.assignees;

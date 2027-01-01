@@ -231,8 +231,8 @@ Env:
 
 | Var | Purpose |
 |---|---|
-| `ISSUE_APPS` | `{"otta":{"repo":"Cliefden/Otta","bundleIds":["com.crawik.otta"],"labels":["from-app"],"assignees":["scw"]}, …}`. `bundleIds`, `labels`, `assignees` optional. |
-| `GITHUB_APP_ID`, `GITHUB_APP_PRIVATE_KEY`, `GITHUB_APP_INSTALLATION_ID` | **Preferred.** A GitHub App installed on the org with *Issues: read & write* on the repos. The key may be the PKCS#1 PEM GitHub downloads (`BEGIN RSA PRIVATE KEY`) or PKCS#8; `\n` escapes work. App JWT (RS256, `crypto.subtle`) → installation token, cached and refreshed 5 min before expiry. |
+| `ISSUE_APPS` | `{"otta":{"repo":"Crawik/Otta","bundleIds":["com.crawik.otta"],"labels":["from-app"],"assignees":["scw"]}, …}`. `bundleIds`, `labels`, `assignees` optional. |
+| `GITHUB_APP_ID`, `GITHUB_APP_PRIVATE_KEY`, optional `GITHUB_APP_INSTALLATION_ID` | **Preferred.** A GitHub App with *Issues: read & write* on the repos. The key may be the PKCS#1 PEM GitHub downloads (`BEGIN RSA PRIVATE KEY`) or PKCS#8; `\n` escapes work. App JWT (RS256, `crypto.subtle`) → installation token, cached per installation and refreshed 5 min before expiry. The installation is found per repo owner (`GET /repos/{owner}/{repo}/installation`, cached), so repos in `ISSUE_APPS` may sit in different accounts/orgs: install the App on each (an App installed outside its own account must be public). `GITHUB_APP_INSTALLATION_ID` is only used for calls that name no repo. |
 | `GITHUB_TOKEN` | Alternative: a fine-grained PAT with Issues read/write on those repos. |
 | `GITHUB_API_URL` | default `https://api.github.com` |
 | `ISSUE_ATTACHMENTS_BUCKET` | optional **private** bucket; files go to `<appKey>/<yyyy-mm>/<uuid>-<name>` and the issue links a 1-year signed URL. Unset → attachments are dropped (noted in the issue). |
