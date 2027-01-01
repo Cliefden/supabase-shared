@@ -332,6 +332,46 @@ Deno.test("githubAppAuth: non-2xx from GitHub throws GitHubError", async () => {
   assertStringIncludes(err.message, "Bad credentials");
 });
 
+Deno.test("githubAppAuth: token(repo) finds the installation per owner, cached; failed lookups retry", async () => {
+  const { pkcs8 } = await testRsaKey();
+  const seen: string[] = [];
+  let crawikInstalled = false;
+  const fakeFetch = (async (input: string | URL | Request, init?: RequestInit) => {
+    const req = new Request(input, init);
+    const path = new URL(req.url).pathname;
+    seen.push(`${req.method} ${path}`);
+    if (path === "/repos/Cliefden/Sextant/installation" || path === "/repos/cliefden/Vivum/installation") {
+      return new Response(JSON.stringify({ id: 111 }), { status: 200 });
+    }
+    if (path === "/repos/Crawik/Otta/installation") {
+      return crawikInstalled
+        ? new Response(JSON.stringify({ id: 222 }), { status: 200 })
+        : new Response('{"message":"Not Found"}', { status: 404 });
+    }
+    const m = path.match(/^\/app\/installations\/(\d+)\/access_tokens$/);
+    if (m && req.method === "POST") {
+      return new Response(JSON.stringify({ token: `ghs_${m[1]}`, expires_at: "2099-01-01T00:00:00Z" }), { status: 201 });
+    }
+    return new Response("unexpected", { status: 500 });
+  }) as typeof fetch;
+
+  const auth = githubAppAuth({ appId: "1", privateKey: pem("PRIVATE KEY", pkcs8), fetch: fakeFetch });
+  assertEquals(await auth.token("Cliefden/Sextant"), "ghs_111");
+  // Same owner (any case): no second lookup, token reused.
+  assertEquals(await auth.token("cliefden/Vivum"), "ghs_111");
+  assertEquals(seen, ["GET /repos/Cliefden/Sextant/installation", "POST /app/installations/111/access_tokens"]);
+
+  // Other owner without the App: 404 GitHubError, not cached.
+  const err = await assertRejects(() => auth.token("Crawik/Otta"), GitHubError);
+  assertEquals(err.status, 404);
+  crawikInstalled = true;
+  assertEquals(await auth.token("Crawik/Otta"), "ghs_222");
+
+  // No repo and no installation id configured → config error.
+  const none = await assertRejects(() => auth.token(), GitHubError);
+  assertEquals(none.status, 500);
+});
+
 // ---------------------------------------------------------------- createIssue
 
 Deno.test("createIssue: request shape and response mapping", async () => {
